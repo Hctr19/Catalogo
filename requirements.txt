@@ -5,3 +5,5 @@ Pillow
 reportlab
 fpdf2
 openpyxl
+sqlalchemy
+mysql-connector-python
