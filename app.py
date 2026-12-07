@@ -1,12 +1,9 @@
 import streamlit as st
 import pandas as pd
 import requests
-import json
-import os
-import math
-import zipfile
-import textwrap
+from datetime import datetime, timedelta
 from io import BytesIO
+from sqlalchemy import create_engine, text
 
 # --- LIBRERÍAS DE DISEÑO ---
 from reportlab.lib.pagesizes import A4
@@ -20,86 +17,13 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
 # --- CONFIGURACIÓN DE PÁGINA ---
 st.set_page_config(page_title="ARIZONE - Multi App 2026", layout="wide")
 
 # Ruta de la fuente
 FONT_BOLD_PATH = "Arial Bold.ttf"
-
-# --- NUEVA FUNCIÓN PARA PROCESAR DIRECCIONES CON GEMINI ---
-def limpiar_telefono_10_digitos(tel):
-    if not tel:
-        return "8330000000"
-    num = "".join(c for c in str(tel) if c.isdigit())
-    if len(num) == 10:
-        return num
-    elif len(num) > 10:
-        return num[-10:]
-    else:
-        return (num + "0000000000")[:10]
-
-def parsear_direccion_con_ia(texto_libre, api_key):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    headers = {"Content-Type": "application/json"}
-    
-    prompt = f"""
-    Analiza el siguiente texto que contiene una dirección de destino para un envío y extrae la información en un formato JSON estrictamente limpio. 
-    Si algún dato no viene en el texto, déjalo como una cadena vacía "". No inventes datos.
-    
-    Texto del cliente: "{texto_libre}"
-    
-    El formato JSON debe ser exactamente con estas llaves obligatorias:
-    {{
-      "name": "Nombre completo de la persona",
-      "phone": "Teléfono a 10 dígitos (solo números)",
-      "street": "Nombre de la calle",
-      "number": "Número exterior",
-      "interiorNumber": "Número interior o departamento",
-      "district": "Colonia",
-      "city": "Ciudad o Municipio",
-      "state": "Código de 2 letras del Estado (ej: TM, NL, JC, CX)",
-      "zipCode": "Código Postal de 5 dígitos",
-      "reference": "Referencias adicionales de la casa/entre calles"
-    }}
-    Devuelve ÚNICAMENTE el JSON estructurado, sin bloques de código Markdown (sin ```json) ni texto explicativo.
-    """
-    
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}]
-    }
-    
-    intentos = 3
-    for intento in range(intentos):
-        try:
-            res = requests.post(url, json=payload, headers=headers, timeout=30)
-            if res.status_code == 200:
-                resultado = res.json()
-                texto_respuesta = resultado['candidates'][0]['content']['parts'][0]['text'].strip()
-                # Limpiar por si acaso la IA ignora la instrucción de omitir markdown
-                if "```" in texto_respuesta:
-                    parts = texto_respuesta.split("```")
-                    for part in parts:
-                        part_clean = part.strip()
-                        if part_clean.startswith("json"):
-                            part_clean = part_clean[4:].strip()
-                        if part_clean.startswith("{") and part_clean.endswith("}"):
-                            texto_respuesta = part_clean
-                            break
-                else:
-                    texto_respuesta = texto_respuesta.strip()
-                return json.loads(texto_respuesta)
-            else:
-                if intento == intentos - 1:
-                    st.error(f"Error HTTP al llamar a la IA (Código {res.status_code}): {res.text}")
-        except requests.exceptions.Timeout:
-            if intento == intentos - 1:
-                st.error(f"Error al procesar con la IA: El servidor de Google no respondió a tiempo después de {intentos} intentos. (Timeout de 30s)")
-        except Exception as e:
-            if intento == intentos - 1:
-                st.error(f"Error al procesar con la IA: {e}")
-    return None
 
 # --- LÓGICA DE AUTORELLENO DE ESTADOS (MÉXICO) ---
 def obtener_estado_por_cp(cp):
@@ -144,6 +68,27 @@ def obtener_paquetes_envia(token):
     except Exception as e:
         pass
     return []
+
+
+def _filtrar_paquetes(paquetes, filtro):
+    """Filtra paquetes de Envia por texto en descripcion/contenido/nombre."""
+    if not paquetes:
+        return []
+    filtro = (filtro or "").strip().lower()
+    return [p for p in paquetes
+            if not filtro or filtro in (p.get("description") or p.get("content") or p.get("name") or "").lower()]
+
+
+def _opciones_paquetes(paquetes_filtrados, primera_opcion):
+    """Arma la lista de opciones con etiqueta y el dict etiqueta -> paquete."""
+    opciones = [primera_opcion]
+    paquetes_dict = {}
+    for p in paquetes_filtrados:
+        nombre = p.get("description") or p.get("content") or p.get("name") or f"Paquete #{p.get('package_id', '')}"
+        desc = f"📦 {nombre} ({p.get('length', 0)}x{p.get('width', 0)}x{p.get('height', 0)} cm - {p.get('weight', 0)} kg)"
+        opciones.append(desc)
+        paquetes_dict[desc] = p
+    return opciones, paquetes_dict
 
 @st.cache_data(show_spinner=False)
 def obtener_detalles_por_cp(cp):
@@ -243,20 +188,8 @@ def app_cotizador():
             filtro_txt = st.text_input("🔍 Buscar SKU/Nombre:", key=f"filtro_{pkg_id}", value=pkg.get("search_txt", "")).strip().lower()
             pkg["search_txt"] = filtro_txt
             
-        paquetes_filtrados = []
-        if paquetes:
-            for p in paquetes:
-                nombre = p.get("description") or p.get("content") or p.get("name") or ""
-                if not filtro_txt or filtro_txt in nombre.lower():
-                    paquetes_filtrados.append(p)
-                    
-        opciones = ["Ingresar manualmente"]
-        paquetes_dict = {}
-        for p in paquetes_filtrados:
-            nombre = p.get("description") or p.get("content") or p.get("name") or f"Paquete #{p.get('package_id', '')}"
-            desc = f"📦 {nombre} ({p.get('length', 0)}x{p.get('width', 0)}x{p.get('height', 0)} cm - {p.get('weight', 0)} kg)"
-            opciones.append(desc)
-            paquetes_dict[desc] = p
+        paquetes_filtrados = _filtrar_paquetes(paquetes, filtro_txt)
+        opciones, paquetes_dict = _opciones_paquetes(paquetes_filtrados, "Ingresar manualmente")
             
         def get_default_index(i_id=pkg_id, ops=opciones):
             for o in ops:
@@ -497,9 +430,8 @@ def app_calculadora():
 # ==========================================
 
 class CatalogoLista(FPDF):
-    def __init__(self, mostrar_precio=True):
+    def __init__(self):
         super().__init__()
-        self.mostrar_precio = mostrar_precio
         try:
             self.add_font("ArialCustom", "B", FONT_BOLD_PATH)
             self.fuente_pdf = "ArialCustom"
@@ -513,7 +445,7 @@ class CatalogoLista(FPDF):
         self.set_text_color(50, 50, 50); self.set_font(self.fuente_pdf, 'B', 10); self.set_xy(10, 10)
         self.cell(0, 10, "CATALOGO PRODUCTOS 2026", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
-    def añadir_producto(self, sku, nombre, url_img, precio="", almacen=""):
+    def añadir_producto(self, sku, nombre, url_img, almacen=""):
         if self.get_y() > 210: self.add_page()
         y_ini = self.get_y()
         try:
@@ -528,72 +460,12 @@ class CatalogoLista(FPDF):
         self.set_x(cX); self.set_font(self.fuente_pdf, 'B', 11); self.set_text_color(0,0,0)
         self.multi_cell(95, 5, str(nombre))
         
-        if self.mostrar_precio and precio:
-            self.ln(2); self.set_x(cX); self.set_font(self.fuente_pdf, 'B', 14); self.set_text_color(227, 29, 43)
-            p_limpio = str(precio).replace('$', '').strip()
-            self.cell(0, 8, f"$ {p_limpio}", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         
         self.set_x(cX); self.set_font(self.fuente_pdf, 'B', 7); self.set_text_color(100,100,100)
         self.cell(0, 5, f"Stock: {almacen}")
         self.set_y(y_ini + 75); self.set_draw_color(227, 29, 43); self.line(10, self.get_y(), 200, self.get_y()); self.ln(8)
 
-def generate_grid_flyer_social(df_chunk, mostrar_precio=True):
-    W, H = 1080, 1080
-    img = Image.new('RGB', (W, H), color=(255, 255, 255))
-    draw = ImageDraw.Draw(img)
-    try: 
-        f_title = ImageFont.truetype(FONT_BOLD_PATH, 60); f_sku = ImageFont.truetype(FONT_BOLD_PATH, 18)
-        f_price = ImageFont.truetype(FONT_BOLD_PATH, 22); f_name = ImageFont.truetype(FONT_BOLD_PATH, 13)
-    except: 
-        f_title = f_sku = f_price = f_name = ImageFont.load_default()
-    
-    draw.rectangle([210, 35, 870, 115], fill=(227, 29, 43))
-    draw.text((540, 75), "PROMOCIONES ACTIVAS", fill="white", font=f_title, anchor="mm")
-    
-    POSS = [(185, 360), (540, 360), (895, 360), (185, 780), (540, 780), (895, 780)]
-    for i, (_, row) in enumerate(df_chunk.iterrows()):
-        if i >= 6: break
-        px, py = POSS[i]; x0, y0 = px - 165, py - 200
-        draw.rectangle([x0, y0, x0+330, y0+400], outline=(220, 220, 220), width=1)
-        try:
-            res = requests.get(row['IMAGEN'], timeout=5)
-            p_img = Image.open(BytesIO(res.content)).convert("RGBA")
-            p_img.thumbnail((280, 240)); img.paste(p_img, (px - p_img.width // 2, y0 + 30), p_img if p_img.mode == 'RGBA' else None)
-        except: pass
-        
-        y_s = y0 + 400 - 85; t_x = x0 + 15
-        if mostrar_precio:
-            p_txt = f"$ {str(row.get('PRECIO 1', '0')).replace('$', '').strip()}"
-            pw = draw.textlength(p_txt, font=f_price) + 16
-            draw.rectangle([x0+15, y_s, x0+15+pw, y_s+48], fill=(227, 29, 43))
-            draw.text((x0+15+pw/2, y_s+24), p_txt, fill="white", font=f_price, anchor="mm")
-            t_x += pw + 12
-        draw.text((t_x, y_s+2), str(row['Sku']), fill=(50,50,50), font=f_sku)
-        n_w = textwrap.wrap(str(row['Nombre']).upper(), width=20); y_n = y_s + 24
-        for line in n_w[:3]: draw.text((t_x, y_n), line, fill=(0,0,0), font=f_name); y_n += 16
-    return img
-
-def generar_flyer_individual(row):
-    W, H = 1080, 1080
-    img = Image.new('RGB', (W, H), color=(255, 255, 255)); draw = ImageDraw.Draw(img)
-    try: f_sku = ImageFont.truetype(FONT_BOLD_PATH, 75); f_name = ImageFont.truetype(FONT_BOLD_PATH, 55)
-    except: f_sku = f_name = ImageFont.load_default()
-    draw.rectangle([40, 40, 1040, 170], fill=(218, 207, 184))
-    draw.text((540, 105), str(row['Sku']).upper(), fill=(0,0,0), font=f_sku, anchor="mm")
-    try:
-        res = requests.get(row['IMAGEN'], timeout=10)
-        p_img = Image.open(BytesIO(res.content)).convert("RGBA")
-        ratio = min(960 / p_img.width, 600 / p_img.height)
-        p_img = p_img.resize((int(p_img.width*ratio), int(p_img.height*ratio)), Image.Resampling.LANCZOS)
-        img.paste(p_img, (W//2 - p_img.width//2, 480 - p_img.height//2), p_img if p_img.mode == 'RGBA' else None)
-    except: pass
-    draw.rectangle([40, 830, 1040, 1040], fill=(218, 207, 184))
-    lines = textwrap.wrap(str(row['Nombre']).upper(), width=28)
-    yt = 880
-    for l in lines[:2]: draw.text((540, yt), l, fill=(0,0,0), font=f_name, anchor="mm"); yt += 80
-    return img
-
-def generar_pdf_3x3_original(df, imagen_fondo=None, mostrar_precio=True):
+def generar_pdf_3x3_original(df, imagen_fondo=None):
     output = BytesIO(); c = canvas.Canvas(output, pagesize=A4); width, height = A4
     f_reader = ImageReader(imagen_fondo) if imagen_fondo else None
     try: pdfmetrics.registerFont(TTFont('Arial-Bold', FONT_BOLD_PATH)); f_bold = "Arial-Bold"
@@ -617,10 +489,6 @@ def generar_pdf_3x3_original(df, imagen_fondo=None, mostrar_precio=True):
         except: pass
         c.setFont(f_bold, 9); c.setFillColor(colors.black); c.drawString(x_b+padding, y_b+padding+(cell_h*0.35), str(row['Sku']))
         p = Paragraph(str(row['Nombre']), style_n); _, ph = p.wrap(cell_w-(2*padding), cell_h*0.3); p.drawOn(c, x_b+padding, y_b+padding+(cell_h*0.35)-ph-2)
-        if mostrar_precio:
-            pv = f"$ {str(row.get('PRECIO 1', '0')).replace('$','')}"; tw = c.stringWidth(pv, f_bold, 10)
-            c.setFillColor(colors.red); c.roundRect(x_b+padding, y_b+padding+8, tw+8, 14, 2, fill=1)
-            c.setFillColor(colors.white); c.drawString(x_b+padding+4, y_b+padding+11.5, pv)
         if (i+1) % 9 == 0: c.showPage()
     c.save(); return output.getvalue()
 
@@ -630,7 +498,6 @@ def generar_pdf_3x3_original(df, imagen_fondo=None, mostrar_precio=True):
 
 def app_pagos():
     import base64
-    from datetime import datetime
 
     # --- Leer credenciales desde secrets ---
     pub_key = st.secrets.get("ECARTPAY_PUBLIC_KEY", "")
@@ -773,284 +640,341 @@ def app_pagos():
 # ==========================================
 # MÓDULO MODIFICADO: COTIZAR PRIMERO, SELECCIONAR Y EMITIR DESPUÉS
 # ==========================================
-def app_generar_guias():
-    # --- PROTECCIÓN POR PIN (Evitar acceso no autorizado) ---
-    pin_correcto = st.secrets.get("GUIAS_PIN", "1234").strip()
-    if "guias_autorizado" not in st.session_state:
-        st.session_state.guias_autorizado = False
+# ==========================================
+# MÓDULO: CONSULTA SKU / SICAR BI
+# ==========================================
 
-    if not st.session_state.guias_autorizado:
-        st.subheader("🔒 Acceso Restringido")
-        pin_ingresado = st.text_input("Introduce el PIN de acceso para entrar a este módulo:", type="password", key="guias_pin_input")
-        if st.button("🔑 Ingresar", key="guias_pin_btn"):
-            if pin_ingresado.strip() == pin_correcto:
-                st.session_state.guias_autorizado = True
-                st.success("¡Acceso concedido!")
-                st.rerun()
-            else:
-                st.error("PIN incorrecto. Intenta de nuevo.")
+def _get_sicar_engine(db_choice):
+    try:
+        prefix = "arizone" if "Arizone" in db_choice else "josivna"
+        user = st.secrets[f"{prefix}_user"]
+        password = st.secrets[f"{prefix}_password"]
+        host = st.secrets[f"{prefix}_host"]
+        port = st.secrets.get(f"{prefix}_port", 3306)
+        return create_engine(f"mysql+mysqlconnector://{user}:{password}@{host}:{port}/", pool_pre_ping=True)
+    except Exception as e:
+        st.error(f"Error conexión: {e}")
+        return None
+
+@st.cache_data(ttl=600)
+def _descubrir_esquema(_engine, db_choice):
+    for schema in ["sicar", "SICAR"]:
+        try:
+            with _engine.connect() as conn:
+                conn.execute(text(f"SELECT 1 FROM {schema}.cliente LIMIT 1"))
+            return schema
+        except Exception:
+            continue
+    return "sicar"
+
+def _ejecutar_consulta_sicar(engine, esquema, query_template):
+    try:
+        final_query = query_template.replace("{db}", esquema)
+        return pd.read_sql(final_query, engine)
+    except Exception as e:
+        st.sidebar.error(f"Error SQL: {e}")
+        return pd.DataFrame()
+
+@st.cache_data(ttl=300)
+def _cargar_clientes_sicar(_engine, db_choice, esquema_act):
+    df = _ejecutar_consulta_sicar(_engine, esquema_act, "SELECT nombre FROM {db}.cliente WHERE status = 1 ORDER BY nombre ASC")
+    return ["Selecciona cliente..."] + df["nombre"].tolist() if not df.empty else ["Sin clientes"]
+
+def app_consulta_sku():
+    db_seleccionada = st.sidebar.selectbox("Base de Datos:", ["Database Arizone", "Database Josivna"], key="sicar_db")
+    engine = _get_sicar_engine(db_seleccionada)
+    if not engine:
         return
 
-    # Si está autorizado, se muestra el módulo con opción de bloquear
-    col_title, col_lock = st.columns([4, 1])
-    with col_title:
-        st.title("🎫 Generación de Guías con Inteligencia Artificial")
-    with col_lock:
-        st.write(" ")
-        if st.button("🔒 Bloquear Módulo"):
-            st.session_state.guias_autorizado = False
-            st.rerun()
-            
-    token = st.secrets.get("ENVIA_TOKEN", "").replace("Bearer ", "").strip()
-    gemini_key = st.secrets.get("GEMINI_API_KEY", "").strip()
-    
-    if not token:
-        st.error("Falta el token de Envia en st.secrets (ENVIA_TOKEN).")
-        return
+    esquema = _descubrir_esquema(engine, db_seleccionada)
+    lista_clientes = _cargar_clientes_sicar(engine, db_seleccionada, esquema)
 
-    # Inicializar estados para las tarifas encontradas
-    if "tarifas_disponibles" not in st.session_state:
-        st.session_state.tarifas_disponibles = []
-    if "payload_respaldo" not in st.session_state:
-        st.session_state.payload_respaldo = None
+    st.sidebar.divider()
+    modo = st.sidebar.radio("Pantalla:", ["Historial por SKU", "Reporte de ventas por Cliente"], key="sicar_modo")
 
-    # --- SECCIÓN DE ENTRADA INTELIGENTE (IA) ---
-    st.markdown("### 🧠 Entrada Inteligente de Dirección")
-    with st.expander("✨ Pegar dirección en texto plano (La IA rellenará el destino automáticamente)", expanded=True):
-        texto_direccion = st.text_area("Pega aquí el bloque de texto que te mandó tu cliente (Ej: Nombre, Calle, CP todo junto):", 
-                                       placeholder="Ej: Enviar a Juan Pérez, cel 8331234567, Calle Hidalgo 302 Col. Centro, Tampico, Tamaulipas, CP 89000.")
-        if st.button("🪄 Procesar y Rellenar Campos", type="primary"):
-            if not gemini_key:
-                st.error("No has configurado la `GEMINI_API_KEY` en tus secrets.")
-            elif not texto_direccion:
-                st.warning("Por favor escribe o pega algún texto.")
+    with st.sidebar:
+        st.divider()
+        col1, col2 = st.columns(2)
+        inicio_dt = col1.date_input("Desde", datetime.now() - timedelta(days=365), key="sicar_desde")
+        fin_dt = col2.date_input("Hasta", datetime.now(), key="sicar_hasta")
+        inicio = f"{inicio_dt} 00:00:00"
+        fin = f"{fin_dt} 23:59:59"
+        cliente_sel = st.selectbox("Selecciona Cliente:", lista_clientes, key="sicar_cliente") if modo != "Historial por SKU" else None
+
+    def obtener_ventas_totales(cliente=None):
+        dfs = []
+        for tipo, tabla, id_col in [("VENTA (T)", "ticket", "tic_id"), ("VENTA (N)", "nota", "not_id")]:
+            alias = tabla[0]
+            q = (
+                f"SELECT v.fecha, '{tipo}' as TIPO, c.nombre as CLIENTE, TRIM(dv.clave) as clave, "
+                f"dv.descripcion, dv.cantidad, dv.PrecioCompra as COSTO_U, dv.PrecioCon as VENTA_U, "
+                f"dv.ImporteCompra as TOTAL_C, dv.ImporteCon as TOTAL_V "
+                f"FROM {{db}}.venta v "
+                f"INNER JOIN {{db}}.detallev dv ON v.ven_id = dv.ven_id "
+                f"INNER JOIN {{db}}.{tabla} {alias} ON v.{id_col} = {alias}.{id_col} "
+                f"INNER JOIN {{db}}.cliente c ON {alias}.cli_id = c.cli_id "
+                f"WHERE v.status = 1 AND v.fecha BETWEEN '{inicio}' AND '{fin}'"
+            )
+            if cliente:
+                q += f" AND c.nombre = '{cliente}'"
+            dfs.append(_ejecutar_consulta_sicar(engine, esquema, q))
+
+        if all(df.empty for df in dfs):
+            return pd.DataFrame()
+
+        return pd.concat(dfs).sort_values("fecha", ascending=False)
+
+    def obtener_devoluciones(cliente=None):
+        q = f"""
+        SELECT nc.fecha, 'DEVOLUCION' as TIPO, c.nombre as CLIENTE, dn.clave, dn.descripcion, dn.cantidad,
+        dn.PrecioCompra as COSTO_U, dn.PrecioCon as VENTA_U, dn.ImporteCompra as TOTAL_C, dn.ImporteCon as TOTAL_V
+        FROM {{db}}.notacredito nc
+        INNER JOIN {{db}}.detallen dn ON nc.ncr_id = dn.ncr_id
+        LEFT JOIN {{db}}.ticket t ON nc.tic_id = t.tic_id
+        LEFT JOIN {{db}}.nota n ON nc.not_id = n.not_id
+        LEFT JOIN {{db}}.cliente c ON (t.cli_id = c.cli_id OR n.cli_id = c.cli_id)
+        WHERE nc.status = 1 AND nc.fecha BETWEEN '{inicio}' AND '{fin}'
+        """
+        if cliente:
+            q += f" AND c.nombre = '{cliente}'"
+        df_dev = _ejecutar_consulta_sicar(engine, esquema, q)
+        return df_dev.sort_values("fecha", ascending=False) if not df_dev.empty else df_dev
+
+    def obtener_historial_completo_sku(sku, f_inicio, f_fin):
+        df_stock = _ejecutar_consulta_sicar(engine, esquema, f"SELECT existencia FROM {{db}}.articulo WHERE TRIM(clave) = '{sku}' AND status = 1")
+        current_stock = float(df_stock.iloc[0]["existencia"]) if not df_stock.empty else 0.0
+
+        q = f"""
+        -- 1. Compras Directas (Entrada)
+        SELECT 
+            c.fecha AS fecha,
+            'ENTRADA' AS TIPO,
+            'Compra Directa' AS CONCEPTO,
+            COALESCE(p.nombre, 'PROVEEDOR DESCONOCIDO') AS DETALLE,
+            d.cantidad AS cantidad
+        FROM {{db}}.compra c
+        INNER JOIN {{db}}.detallec d ON c.com_id = d.com_id
+        INNER JOIN {{db}}.articulo art ON d.art_id = art.art_id
+        LEFT JOIN {{db}}.proveedor p ON c.pro_id = p.pro_id
+        WHERE c.status = 1 
+          AND art.status = 1
+          AND TRIM(d.clave) = '{sku}'
+
+        UNION ALL
+
+        -- 2. Ajustes Positivos de Stock (Entrada)
+        SELECT 
+            aj.fecha AS fecha,
+            'ENTRADA' AS TIPO,
+            'Ajuste Positivo' AS CONCEPTO,
+            COALESCE(aj.comentario, 'Ajuste de Stock') AS DETALLE,
+            aja.diferencia AS cantidad
+        FROM {{db}}.ajusteinventario aj
+        INNER JOIN {{db}}.ajusteinventarioarticulo aja ON aj.ain_id = aja.ain_id
+        INNER JOIN {{db}}.articulo art ON aja.art_id = art.art_id
+        WHERE aja.diferencia > 0 
+          AND art.status = 1
+          AND TRIM(art.clave) = '{sku}'
+
+        UNION ALL
+
+        -- 3. Devoluciones de Clientes (Entrada)
+        SELECT 
+            nc.fecha AS fecha,
+            'ENTRADA' AS TIPO,
+            'Devolución Cliente' AS CONCEPTO,
+            COALESCE(cli.nombre, 'CLIENTE DESCONOCIDO') AS DETALLE,
+            dn.cantidad AS cantidad
+        FROM {{db}}.notacredito nc
+        INNER JOIN {{db}}.detallen dn ON nc.ncr_id = dn.ncr_id
+        INNER JOIN {{db}}.articulo art ON dn.art_id = art.art_id
+        LEFT JOIN {{db}}.ticket t ON nc.tic_id = t.tic_id
+        LEFT JOIN {{db}}.nota n ON nc.not_id = n.not_id
+        LEFT JOIN {{db}}.cliente cli ON (t.cli_id = cli.cli_id OR n.cli_id = cli.cli_id)
+        WHERE nc.status = 1 
+          AND art.status = 1
+          AND TRIM(dn.clave) = '{sku}'
+
+        UNION ALL
+
+        -- 4. Ventas (Tickets y Notas) (Salida)
+        SELECT 
+            v.fecha AS fecha,
+            'SALIDA' AS TIPO,
+            CASE 
+                WHEN v.tic_id IS NOT NULL THEN 'Venta (Ticket)'
+                ELSE 'Venta (Nota)'
+            END AS CONCEPTO,
+            COALESCE(cli.nombre, 'CLIENTE DESCONOCIDO') AS DETALLE,
+            dv.cantidad AS cantidad
+        FROM {{db}}.venta v
+        INNER JOIN {{db}}.detallev dv ON v.ven_id = dv.ven_id
+        INNER JOIN {{db}}.articulo art ON dv.art_id = art.art_id
+        LEFT JOIN {{db}}.ticket t ON v.tic_id = t.tic_id
+        LEFT JOIN {{db}}.nota n ON v.not_id = n.not_id
+        LEFT JOIN {{db}}.cliente cli ON (t.cli_id = cli.cli_id OR n.cli_id = cli.cli_id)
+        WHERE v.status = 1 
+          AND art.status = 1
+          AND (t.tic_id IS NOT NULL OR n.not_id IS NOT NULL)
+          AND TRIM(dv.clave) = '{sku}'
+
+        UNION ALL
+
+        -- 5. Ajustes Negativos / Mermas (Salida)
+        SELECT 
+            aj.fecha AS fecha,
+            'SALIDA' AS TIPO,
+            'Ajuste Negativo (Merma)' AS CONCEPTO,
+            COALESCE(aj.comentario, 'Ajuste de Stock') AS DETALLE,
+            ABS(aja.diferencia) AS cantidad
+        FROM {{db}}.ajusteinventario aj
+        INNER JOIN {{db}}.ajusteinventarioarticulo aja ON aj.ain_id = aja.ain_id
+        INNER JOIN {{db}}.articulo art ON aja.art_id = art.art_id
+        WHERE aja.diferencia < 0 
+          AND art.status = 1
+          AND TRIM(art.clave) = '{sku}'
+
+        UNION ALL
+
+        -- 6. Traspasos Salientes (Salida)
+        SELECT 
+            COALESCE(t.fechaApl, t.fecha) AS fecha,
+            'SALIDA' AS TIPO,
+            'Traspaso Saliente' AS CONCEPTO,
+            CONCAT('Hacia: ', COALESCE(t.aliasDes, 'DESTINO DESCONOCIDO')) AS DETALLE,
+            dt.cantidad AS cantidad
+        FROM {{db}}.traspaso t
+        INNER JOIN {{db}}.detallet dt ON t.tra_id = dt.tra_id
+        INNER JOIN {{db}}.articulo art ON dt.art_id = art.art_id
+        WHERE t.fechaCan IS NULL 
+          AND art.status = 1
+          AND TRIM(dt.clave) = '{sku}'
+        """
+
+        df = _ejecutar_consulta_sicar(engine, esquema, q)
+        if df.empty:
+            return df
+
+        df = df.sort_values("fecha", ascending=False).reset_index(drop=True)
+
+        stock_after = []
+        stock_before = []
+        running_stock = current_stock
+
+        for _, row in df.iterrows():
+            qty = float(row['cantidad'])
+            tipo = row['TIPO']
+
+            sa = running_stock
+            if tipo == 'ENTRADA':
+                sb = sa - qty
             else:
-                with st.spinner("La Inteligencia Artificial está ordenando los datos..."):
-                    datos_ia = parsear_direccion_con_ia(texto_direccion, gemini_key)
-                    if datos_ia:
-                        st.session_state["dest_name"] = datos_ia.get("name", "")
-                        st.session_state["dest_phone"] = datos_ia.get("phone", "")
-                        st.session_state["dest_street"] = datos_ia.get("street", "")
-                        st.session_state["dest_number"] = datos_ia.get("number", "")
-                        st.session_state["dest_interior"] = datos_ia.get("interiorNumber", "")
-                        st.session_state["dest_district"] = datos_ia.get("district", "")
-                        st.session_state["dest_city"] = datos_ia.get("city", "")
-                        st.session_state["dest_state"] = datos_ia.get("state", "")
-                        st.session_state["dest_cp"] = datos_ia.get("zipCode", "")
-                        st.session_state["dest_ref"] = datos_ia.get("reference", "")
-                        st.success("¡Campos de Destino actualizados con éxito!")
-                        st.rerun()
+                sb = sa + qty
 
-    st.markdown("---")
+            stock_after.append(sa)
+            stock_before.append(sb)
+            running_stock = sb
 
-    # --- DISEÑO EN 3 COLUMNAS ---
-    col_origen, col_destino, col_paquete = st.columns([1.1, 1.1, 1.2])
+        df['Stock Previo'] = stock_before
+        df['Stock Resultante'] = stock_after
 
-    with col_origen:
-        st.subheader("Dirección de Origen")
-        orig_name = st.text_input("Nombre completo *", value=st.secrets.get("ORIGIN_NAME", "Arizone Supply"), key="orig_name")
-        orig_company = st.text_input("Empresa", value=st.secrets.get("ORIGIN_COMPANY", "Arizone Supply"), key="orig_company")
-        orig_email = st.text_input("Email", value=st.secrets.get("ORIGIN_EMAIL", "hector.arizone@gmail.com"), key="orig_email")
-        orig_phone = st.text_input("Teléfono *", value=st.secrets.get("ORIGIN_PHONE", "8333315287"), key="orig_phone")
-        orig_country = st.selectbox("País *", ["Mexico"], key="orig_country")
-        orig_street = st.text_input("Calle *", value=st.secrets.get("ORIGIN_STREET", "Calle Limite Sur"), key="orig_street")
-        orig_number = st.text_input("Número", value=st.secrets.get("ORIGIN_NUMBER", "412"), key="orig_number")
-        orig_cp = st.text_input("Código postal *", value="89364", key="orig_cp")
-        
-        c_o, e_o = obtener_detalles_por_cp(orig_cp)
-        orig_district = st.text_input("Colonia", value="Jesús Elías Piña IV, V y VI", key="orig_district")
-        orig_city = st.text_input("Ciudad *", value=c_o if c_o else "Tampico", key="orig_city")
-        orig_state = st.text_input("Estado *", value=e_o if e_o else "TM", key="orig_state")
-        orig_rfc = st.text_input("RFC", key="orig_rfc")
-        orig_ref = st.text_input("Referencia de dirección", key="orig_ref")
+        df['fecha_dt'] = pd.to_datetime(df['fecha'])
+        f_ini_dt = pd.to_datetime(f_inicio)
+        f_fin_dt = pd.to_datetime(f_fin)
+        df_filtered = df[(df['fecha_dt'] >= f_ini_dt) & (df['fecha_dt'] <= f_fin_dt)].copy()
+        df_filtered = df_filtered.drop(columns=['fecha_dt'])
 
-    with col_destino:
-        st.subheader("Dirección de Destino")
-        dest_name = st.text_input("Nombre completo *", key="dest_name")
-        dest_company = st.text_input("Empresa", key="dest_company")
-        dest_email = st.text_input("Email", value="cliente@gmail.com", key="dest_email")
-        dest_phone = st.text_input("Teléfono *", key="dest_phone")
-        dest_country = st.selectbox("País *", ["Mexico"], key="dest_country")
-        dest_street = st.text_input("Calle *", key="dest_street")
-        dest_number = st.text_input("Número", key="dest_number")
-        dest_cp = st.text_input("Código postal *", key="dest_cp")
-        
-        c_d, e_d = obtener_detalles_por_cp(dest_cp) if dest_cp else ("", "")
-        dest_district = st.text_input("Colonia", value=st.session_state.get("dest_district", ""), key="dest_district")
-        dest_city = st.text_input("Ciudad *", value=c_d if c_d else st.session_state.get("dest_city", ""), key="dest_city")
-        dest_state = st.text_input("Estado *", value=e_d if e_d else st.session_state.get("dest_state", ""), key="dest_state")
-        dest_rfc = st.text_input("RFC", key="dest_rfc")
-        dest_ref = st.text_input("Referencia de dirección", value=st.session_state.get("dest_ref", ""), key="dest_ref")
+        return df_filtered.sort_values("fecha", ascending=False)
 
-    with col_paquete:
-        st.subheader("Tipo de Envío y Paquete")
-        tipo_envio = st.radio("Tipo de Envío", ["Caja", "Sobre", "Carga"], horizontal=True)
-        
-        paquetes = obtener_paquetes_envia(token)
-        filtro_p = st.text_input("🔍 Buscar empaque guardado SKU:", key="guias_filtro_sku").strip().lower()
-        
-        paquetes_filtrados = []
-        for p in paquetes:
-            n = p.get("description") or p.get("content") or p.get("name") or ""
-            if not filtro_p or filtro_p in n.lower():
-                paquetes_filtrados.append(p)
-                
-        opciones_p = ["Manual"]
-        paquetes_dict = {}
-        for p in paquetes_filtrados:
-            n = p.get("description") or p.get("content") or p.get("name") or f"Paquete #{p.get('package_id', '')}"
-            d = f"📦 {n} ({p.get('length', 0)}x{p.get('width', 0)}x{p.get('height', 0)} cm - {p.get('weight', 0)} kg)"
-            opciones_p.append(d)
-            paquetes_dict[d] = p
-            
-        sel_p = st.selectbox("Paquetes guardados", opciones_p, key="guias_sel_p")
-        
-        v_w, v_l, v_wd, v_h, v_desc = 1.0, 20, 20, 20, "box"
-        if sel_p in paquetes_dict:
-            p_sel = paquetes_dict[sel_p]
-            v_w = float(p_sel.get("weight", 1.0))
-            v_l = int(float(p_sel.get("length", 20)))
-            v_wd = int(float(p_sel.get("width", 20)))
-            v_h = int(float(p_sel.get("height", 20)))
-            v_desc = p_sel.get("description") or p_sel.get("content") or "box"
+    if modo == "Historial por SKU":
+        st.header(f"🔍 SKU - {db_seleccionada}")
+        sku_input = st.sidebar.text_input("Ingresa SKU:", key="sicar_sku").upper().strip()
+        if sku_input:
+            df_historial = obtener_historial_completo_sku(
+                sku=sku_input,
+                f_inicio=inicio,
+                f_fin=fin
+            )
 
-        p_desc = st.text_input("Contenido *", value=v_desc)
-        p_weight = st.number_input("Peso (KG) *", min_value=0.1, value=v_w, step=0.1)
-        p_len = st.number_input("Largo (CM) *", min_value=1, value=v_l)
-        p_wid = st.number_input("Ancho (CM) *", min_value=1, value=v_wd)
-        p_hei = st.number_input("Alto (CM) *", min_value=1, value=v_h)
-        
-        st.markdown("---")
-        
-        # --- PASO 1: BOTÓN SÓLO PARA COTIZAR ---
-        if st.button("🔍 Cotizar Opciones Disponibles", type="primary", use_container_width=True):
-            if not (dest_name and dest_street and dest_cp and dest_phone):
-                st.error("Por favor completa los campos obligatorios del Destinatario (*).")
-                return
-                
-            with st.spinner("Consultando tarifas en tiempo real..."):
-                url_rate = "https://api.envia.com/ship/rate/"
-                headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-                
-                try:
-                    tarifas_encontradas = []
-                    ultimo_payload = None
-                    # Realizamos la cotización por cada paquetería para cumplir con la obligatoriedad de la llave 'carrier' en Envia API
-                    for carrier in ["afimex", "paquetexpress", "estafeta", "tresguerras", "fedex"]:
-                        payload = {
-                            "origin": {
-                                "name": orig_name, "company": orig_company, "email": orig_email, 
-                                "phone": limpiar_telefono_10_digitos(orig_phone),
-                                "street": orig_street, "number": orig_number, "district": orig_district,
-                                "city": orig_city, "state": orig_state, "country": "MX", "postalCode": str(orig_cp)
-                            },
-                            "destination": {
-                                "name": dest_name, "company": dest_company, "email": dest_email, 
-                                "phone": limpiar_telefono_10_digitos(dest_phone),
-                                "street": dest_street, "number": dest_number, "district": dest_district,
-                                "city": dest_city, "state": dest_state, "country": "MX", "postalCode": str(dest_cp)
-                            },
-                            "packages": [{
-                                "type": "box", "content": "box", "amount": 1, "declaredValue": 0,
-                                "weight": p_weight, "weightUnit": "KG", "lengthUnit": "CM",
-                                "dimensions": {"length": p_len, "width": p_wid, "height": p_hei}
-                            }],
-                            "shipment": {"type": 1, "carrier": carrier},
-                            "settings": {"currency": "MXN"}
-                        }
-                        ultimo_payload = payload
-                        res = requests.post(url_rate, json=payload, headers=headers)
-                        res_data = res.json()
-                        if "data" in res_data and res_data["data"]:
-                            for r in res_data["data"]:
-                                tarifas_encontradas.append(r)
-                                
-                    if tarifas_encontradas:
-                        st.session_state.tarifas_disponibles = sorted(tarifas_encontradas, key=lambda x: x.get('totalPrice', 99999))
-                        st.session_state.payload_respaldo = ultimo_payload
-                        st.success(f"¡Se encontraron {len(st.session_state.tarifas_disponibles)} opciones de envío!")
-                    else:
-                        st.session_state.tarifas_disponibles = []
-                        st.error("No se encontró cobertura en ninguna paquetería.")
-                except Exception as e:
-                    st.error(f"Error de conexión al cotizar: {e}")
+            if not df_historial.empty:
+                detalles = sorted(df_historial["DETALLE"].dropna().unique().tolist())
+                detalle_sel = st.multiselect("Filtrar por DETALLE (cliente / proveedor):", options=detalles, default=detalles, key="sicar_filtro_detalle")
+                df_historial = df_historial[df_historial["DETALLE"].isin(detalle_sel)]
 
-    # --- PASO 2: SELECCIÓN MANUAL Y GENERACIÓN FINALES ---
-    if st.session_state.tarifas_disponibles and st.session_state.payload_respaldo:
-        st.markdown("---")
-        st.subheader("📊 Selecciona la paquetería de tu preferencia")
-        
-        opciones_select = []
-        mapeo_tarifas = {}
-        
-        for t in st.session_state.tarifas_disponibles:
-            texto_opcion = f"🚚 {t['carrierDescription']} ({t['serviceDescription']}) - Est. Entrega: {t['deliveryEstimate']} - ${t['totalPrice']} MXN"
-            opciones_select.append(texto_opcion)
-            mapeo_tarifas[texto_opcion] = t
-            
-        paqueteria_elegida = st.selectbox("Opciones encontradas (Ordenadas por menor costo):", opciones_select)
-        
-        if st.button("🎫 Confirmar y Generar Guía Ahora", type="secondary", use_container_width=True):
-            tarifa_final = mapeo_tarifas[paqueteria_elegida]
-            payload_envio = st.session_state.payload_respaldo
-            
-            payload_envio["shipment"]["carrier"] = tarifa_final["carrier"]
-            payload_envio["shipment"]["service"] = tarifa_final["service"]
-            
-            # Asegurar parámetros de configuración de impresión requeridos por Envia al generar etiqueta
-            if "settings" not in payload_envio or not payload_envio["settings"]:
-                payload_envio["settings"] = {"currency": "MXN"}
-            payload_envio["settings"]["printFormat"] = "PDF"
-            payload_envio["settings"]["printSize"] = "PAPER_4X6"
-            
-            # Restaurar el contenido original p_desc para la etiqueta, a menos que sea Afimex
-            content_value = "box" if tarifa_final["carrier"] == "afimex" else p_desc
-            for pkg in payload_envio.get("packages", []):
-                pkg["content"] = content_value
-            
-            with st.spinner(f"Emitiendo guía oficial con {tarifa_final['carrierDescription']}..."):
-                url_gen = "https://api.envia.com/ship/generate/"
-                headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-                
-                try:
-                    res_gen = requests.post(url_gen, json=payload_envio, headers=headers)
-                    gen_data = res_gen.json()
-                    
-                    if "data" in gen_data and gen_data["data"]:
-                        info_guia = gen_data["data"][0]
-                        st.success("🎉 ¡Guía Creada Exitosamente!")
-                        st.write(f"**Número de Rastreo:** `{info_guia.get('trackingNumber')}`")
-                        
-                        url_pdf = info_guia.get("label")
-                        if url_pdf:
-                            st.link_button("📥 Descargar Guía (PDF)", url_pdf, type="primary")
-                            
-                        st.session_state.tarifas_disponibles = []
-                        st.session_state.payload_respaldo = None
-                    else:
-                        st.error(f"Error de Envia al generar: {gen_data.get('error', {}).get('message', 'Desconocido')}")
-                except Exception as e:
-                    st.error(f"Error de conexión al emitir la guía: {e}")
+                if df_historial.empty:
+                    st.info("No hay registros para los DETALLE seleccionados.")
+                else:
+                    total_entradas = df_historial[df_historial["TIPO"] == "ENTRADA"]["cantidad"].sum()
+                    total_salidas = df_historial[df_historial["TIPO"] == "SALIDA"]["cantidad"].sum()
+                    balance_neto = total_entradas - total_salidas
+
+                    col1, col2, col3 = st.columns(3)
+                    col1.metric("Total Entradas", f"{total_entradas:,.2f}")
+                    col2.metric("Total Salidas", f"{total_salidas:,.2f}")
+                    col3.metric("Balance Neto (Stock)", f"{balance_neto:,.2f}")
+
+                    st.divider()
+                    st.dataframe(df_historial, use_container_width=True, hide_index=True)
+            else:
+                st.info("No se encontraron registros para este SKU en el periodo seleccionado.")
+
+    elif modo == "Reporte de ventas por Cliente" and cliente_sel != "Selecciona cliente...":
+        df_ventas = obtener_ventas_totales(cliente=cliente_sel)
+        df_devs = obtener_devoluciones(cliente=cliente_sel)
+
+        st.header(f"📊 Reporte Financiero - {cliente_sel}")
+
+        v_n = df_ventas["TOTAL_V"].sum() if not df_ventas.empty else 0.0
+        c_n = df_ventas["TOTAL_C"].sum() if not df_ventas.empty else 0.0
+        d_v = df_devs["TOTAL_V"].sum() if not df_devs.empty else 0.0
+        d_c = df_devs["TOTAL_C"].sum() if not df_devs.empty else 0.0
+
+        total_v = v_n - d_v
+        total_c = c_n - d_c
+
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Venta Neta (Ventas - Dev)", f"${total_v:,.2f}")
+        col2.metric("Costo Neto", f"${total_c:,.2f}")
+        col3.metric("Utilidad", f"${total_v - total_c:,.2f}")
+
+        # --- Tabla única: ventas en positivo y devoluciones en negativo ---
+        df_devs_neg = df_devs.copy()
+        if not df_devs_neg.empty:
+            for _col in ["cantidad", "TOTAL_C", "TOTAL_V"]:
+                if _col in df_devs_neg.columns:
+                    df_devs_neg[_col] = -df_devs_neg[_col]
+        df_mov = pd.concat([df_ventas, df_devs_neg]).sort_values("fecha", ascending=False) if (not df_ventas.empty or not df_devs_neg.empty) else pd.DataFrame()
+
+        st.subheader("🛒 Ventas y Devoluciones")
+        if not df_mov.empty:
+            fila_total = {c: "" for c in df_mov.columns}
+            fila_total.update({"TIPO": "TOTAL", "descripcion": "TOTAL"})
+            for _col in ["cantidad", "TOTAL_C", "TOTAL_V"]:
+                if _col in df_mov.columns:
+                    fila_total[_col] = df_mov[_col].sum()
+            df_mostrar = pd.concat([df_mov, pd.DataFrame([fila_total])], ignore_index=True)
+            st.dataframe(df_mostrar, use_container_width=True, hide_index=True)
+        else:
+            st.info("No se encontraron ventas ni notas de crédito para este cliente en el periodo seleccionado.")
 
 
 # ==========================================
 # NAVEGACIÓN Y CONTROL
 # ==========================================
 
-menu = st.sidebar.selectbox("Módulo:", ["Suite ARIZONE 2026", "Emitir Guías (IA)", "Calculadora de Comisiones", "Cotizador Envia", "Generador de Pagos"])
+menu = st.sidebar.selectbox("Módulo:", ["Suite ARIZONE 2026", "Calculadora de Comisiones", "Cotizador Envia", "Generador de Pagos", "Consulta SKU (SICAR BI)"])
 
-if menu == "Emitir Guías (IA)":
-    app_generar_guias()
-elif menu == "Calculadora de Comisiones":
+if menu == "Calculadora de Comisiones":
     app_calculadora()
 elif menu == "Cotizador Envia":
     app_cotizador()
 elif menu == "Generador de Pagos":
     app_pagos()
+elif menu == "Consulta SKU (SICAR BI)":
+    app_consulta_sku()
 else:
     st.sidebar.title("Herramientas ARIZONE")
-    opc = st.sidebar.radio("Herramienta:", ["Inicio", "Flyer Individual (1080p)", "Volantes Grid (Redes)", "Catálogo Lista", "Catálogo 3x3 Pro"])
-    mostrar_p = st.sidebar.checkbox("Mostrar PRECIO 1", value=True)
+    opc = st.sidebar.radio("Herramienta:", ["Inicio", "Catálogo Lista", "Catálogo 3x3 Pro"])
     
     if opc == "Inicio":
         st.title("Suite Arizone")
@@ -1095,25 +1019,11 @@ else:
                     st.dataframe(df.head(3), use_container_width=True)
                     
                     if st.button("Generar Todo"):
-                        if opc == "Flyer Individual (1080p)":
-                            zb = BytesIO()
-                            with zipfile.ZipFile(zb, "a") as zf:
-                                for i, r in df.iterrows():
-                                    img = generar_flyer_individual(r)
-                                    buf = BytesIO(); img.save(buf, format='PNG'); zf.writestr(f"flyer_{r.get('Sku',i)}.png", buf.getvalue())
-                            st.download_button("Bajar Flyers", zb.getvalue(), "Flyers.zip")
-                        elif opc == "Volantes Grid (Redes)":
-                            zb = BytesIO()
-                            with zipfile.ZipFile(zb, "a") as zf:
-                                for i in range(0, len(df), 6):
-                                    img = generate_grid_flyer_social(df.iloc[i:i+6], mostrar_p)
-                                    buf = BytesIO(); img.save(buf, format='PNG'); zf.writestr(f"grid_{i//6+1}.png", buf.getvalue())
-                            st.download_button("Bajar Grids", zb.getvalue(), "Grids.zip")
-                        elif opc == "Catálogo Lista":
-                            pdf = CatalogoLista(mostrar_precio=mostrar_p); pdf.add_page()
-                            for _, r in df.iterrows(): pdf.añadir_producto(r['Sku'], r['Nombre'], r['IMAGEN'], r.get('PRECIO 1',''), r.get('Almacen',''))
+                        if opc == "Catálogo Lista":
+                            pdf = CatalogoLista(); pdf.add_page()
+                            for _, r in df.iterrows(): pdf.añadir_producto(r['Sku'], r['Nombre'], r['IMAGEN'], r.get('Almacen',''))
                             st.download_button("Bajar Lista PDF", bytes(pdf.output()), "Lista.pdf")
                         elif opc == "Catálogo 3x3 Pro":
-                            st.download_button("Bajar 3x3 PDF", generar_pdf_3x3_original(df, bg, mostrar_p), "3x3_Pro.pdf")
+                            st.download_button("Bajar 3x3 PDF", generar_pdf_3x3_original(df, bg), "3x3_Pro.pdf")
             except Exception as e:
                 st.error(f"Error al procesar el archivo: {e}")
