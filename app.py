@@ -751,6 +751,8 @@ def app_consulta_sku():
             'ENTRADA' AS TIPO,
             'Compra Directa' AS CONCEPTO,
             COALESCE(p.nombre, 'PROVEEDOR DESCONOCIDO') AS DETALLE,
+            '' AS VentId,
+            COALESCE(c.comentario, '') AS Comentario,
             d.cantidad AS cantidad
         FROM {{db}}.compra c
         INNER JOIN {{db}}.detallec d ON c.com_id = d.com_id
@@ -768,6 +770,8 @@ def app_consulta_sku():
             'ENTRADA' AS TIPO,
             'Ajuste Positivo' AS CONCEPTO,
             COALESCE(aj.comentario, 'Ajuste de Stock') AS DETALLE,
+            '' AS VentId,
+            COALESCE(aj.comentario, '') AS Comentario,
             aja.diferencia AS cantidad
         FROM {{db}}.ajusteinventario aj
         INNER JOIN {{db}}.ajusteinventarioarticulo aja ON aj.ain_id = aja.ain_id
@@ -784,6 +788,8 @@ def app_consulta_sku():
             'ENTRADA' AS TIPO,
             'Devolución Cliente' AS CONCEPTO,
             COALESCE(cli.nombre, 'CLIENTE DESCONOCIDO') AS DETALLE,
+            '' AS VentId,
+            COALESCE(nc.comentario, '') AS Comentario,
             dn.cantidad AS cantidad
         FROM {{db}}.notacredito nc
         INNER JOIN {{db}}.detallen dn ON nc.ncr_id = dn.ncr_id
@@ -806,6 +812,8 @@ def app_consulta_sku():
                 ELSE 'Venta (Nota)'
             END AS CONCEPTO,
             COALESCE(cli.nombre, 'CLIENTE DESCONOCIDO') AS DETALLE,
+            CAST(v.ven_id AS CHAR) AS VentId,
+            COALESCE(v.comentario, '') AS Comentario,
             dv.cantidad AS cantidad
         FROM {{db}}.venta v
         INNER JOIN {{db}}.detallev dv ON v.ven_id = dv.ven_id
@@ -826,6 +834,8 @@ def app_consulta_sku():
             'SALIDA' AS TIPO,
             'Ajuste Negativo (Merma)' AS CONCEPTO,
             COALESCE(aj.comentario, 'Ajuste de Stock') AS DETALLE,
+            '' AS VentId,
+            COALESCE(aj.comentario, '') AS Comentario,
             ABS(aja.diferencia) AS cantidad
         FROM {{db}}.ajusteinventario aj
         INNER JOIN {{db}}.ajusteinventarioarticulo aja ON aj.ain_id = aja.ain_id
@@ -842,6 +852,8 @@ def app_consulta_sku():
             'SALIDA' AS TIPO,
             'Traspaso Saliente' AS CONCEPTO,
             CONCAT('Hacia: ', COALESCE(t.aliasDes, 'DESTINO DESCONOCIDO')) AS DETALLE,
+            '' AS VentId,
+            COALESCE(t.comentario, '') AS Comentario,
             dt.cantidad AS cantidad
         FROM {{db}}.traspaso t
         INNER JOIN {{db}}.detallet dt ON t.tra_id = dt.tra_id
